@@ -23,8 +23,8 @@ apt-get update -y
 apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
 print_message "Installing all required packages..."
-apt-get install vim wget git openssh iproute2 python python-pip cmake ccache libzmq rsync root-repo file \
-clinfo ocl-icd opencl-headers fastfetch vulkan-headers vulkan-loader shaderc termux-services -y
+apt-get install vim wget git openssh iproute2 python python-pip cmake ninja ccache libzmq rsync root-repo file \
+clinfo ocl-icd opencl-headers fastfetch vulkan-headers vulkan-loader shaderc spirv-headers termux-services -y
 
 print_message "Installing Python dependencies..."
 pip install zeroconf
