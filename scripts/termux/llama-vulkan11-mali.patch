@@ -1,0 +1,413 @@
+llama-vulkan11-mali.patch -- run llama.cpp's Vulkan backend on a Vulkan 1.1 driver
+=================================================================================
+
+Applies to: ggml-org/llama.cpp commit f5b4584c7f76af92728f642124a0043436cafbc3
+            ("build-3rd-party : run on HF jobs (#34723)", 2026-12-14)
+Target:     Samsung Galaxy Note10+ (Exynos 9825), Android 12, Termux.
+            Mali-G76, Vulkan 1.1.177, driver v1.r32p1-01bet2 (driverID 9),
+            Android loader 1.1.0 ($PREFIX/lib/libvulkan.so -> /system/lib64/libvulkan.so,
+            from the vulkan-loader-android package). No other Vulkan driver needed.
+
+What it changes (Vulkan 1.2+ instances/devices keep the upstream code paths):
+  * accepts a Vulkan 1.1 loader/instance (upstream throws "Vulkan 1.2 required");
+  * on a 1.1 instance or device (ggml_vk_api_1_1), queries and enables the extensions that were
+    promoted to 1.2 (16/8-bit storage, shader_float16_int8, timeline_semaphore,
+    shader_subgroup_extended_types, vulkan_memory_model, host_query_reset, shader_float_controls)
+    instead of the VkPhysicalDeviceVulkan11/12 feature/property structs; requires
+    VK_KHR_timeline_semaphore; leaves buffer device address and cooperative matrices off;
+  * points vkWaitSemaphores/vkSignalSemaphore/vkGetSemaphoreCounterValue/vkResetQueryPool at the
+    KHR/EXT entry points (the Android loader returns trampolines for the core 1.2 names that the
+    1.1 driver doesn't implement);
+  * compiles the runtime shaders for Vulkan 1.1 / SPIR-V 1.3 instead of Vulkan 1.2 / SPIR-V 1.5;
+  * falls back to vkGetDeviceQueue when vkGetDeviceQueue2 returns VK_NULL_HANDLE (it does on this
+    driver; without it the first vkQueueSubmit segfaults in the loader);
+  * caps the RMS_NORM block size (and the rms_norm+mul+rope fusion limit) at
+    1 << floor(log2(maxComputeWorkGroupInvocations)): 256 on Mali-G76, whose limit is 384. The
+    512-thread variant gave wrong results there. Devices with >= 512 invocations are unaffected;
+  * turns cooperative matrix support off on a 1.1 device (some of those shaders need SPIR-V 1.4+).
+
+Apply and build (Termux, needs clang cmake ninja git; the build fetches Shaderc/glslang/SPIRV-Tools):
+  git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp && cd ~/llama.cpp
+  git checkout f5b4584c7f76af92728f642124a0043436cafbc3   # or: git fetch --depth 1 origin <sha> first
+  git apply --check /path/to/llama-vulkan11-mali.patch && git apply /path/to/llama-vulkan11-mali.patch
+  cmake -B build -G Ninja -DGGML_VULKAN=ON -DGGML_RPC=ON -DCMAKE_BUILD_TYPE=Release
+  cmake --build build -j6       # ~20 min on the phone from scratch
+  build/bin/llama-cli --list-devices            # -> Vulkan0: Mali-G76 (10968 MiB, 10968 MiB free)
+  build/bin/test-backend-ops -b Vulkan0 -o MUL_MAT
+
+Tested on the phone with test-backend-ops -b Vulkan0 (no failures): ADD 180/180, SOFT_MAX 241/241,
+ROPE 734/734, RMS_NORM 121/121, GET_ROWS 261/261 (without r=8500000), CPY 262/262, MUL_MAT 2935/2935.
+
+Known limit: the GET_ROWS cases with r=8500000 abort with vk::OutOfHostMemoryError in
+vkEndCommandBuffer. The driver reports maxComputeWorkGroupCount = 2^32-1, so the backend records a
+single dispatch with 8,500,000 workgroups in y, which this driver apparently can't record. The
+patch doesn't touch GET_ROWS or dispatch sizes, so this looks like a driver limit, but it couldn't be
+compared against an unpatched build (upstream doesn't start on this driver). Skip those cases with:
+  -o GET_ROWS -p '^(?!.*r=8500000,)'
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+index b3be665..a5e67ae 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-shaderc.cpp
+@@ -45,11 +45,13 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
+     // The generator writes a header line followed by one NAME=VALUE macro per line.
+     std::istringstream recipe(std::string(data, size));
+     std::string name, filename;
+-    bool spv16;
+-    if (!(recipe >> name >> filename >> spv16)) {
++    // 0: Vulkan 1.2 / SPIR-V 1.5, 1: Vulkan 1.3 / SPIR-V 1.6, 2: Vulkan 1.1 / SPIR-V 1.3 (set by ggml-vulkan for Vulkan 1.1 devices)
++    unsigned target;
++    if (!(recipe >> name >> filename >> target) || target > 2) {
+         error = "invalid shader recipe";
+         return {};
+     }
++    const bool spv16 = target == 1;
+     recipe.ignore(1, '\n');
+ 
+     size_t source_size;
+@@ -65,8 +67,13 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
+         return {};
+     }
+     shaderc::CompileOptions options;
+-    options.SetTargetEnvironment(shaderc_target_env_vulkan, spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
+-    options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
++    if (target == 2) {
++        options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
++        options.SetTargetSpirv(shaderc_spirv_version_1_3);
++    } else {
++        options.SetTargetEnvironment(shaderc_target_env_vulkan, spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
++        options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
++    }
+     // spirv-opt workarounds for CM1 (#10734), BF16 (#15344), RoPE (#16860), and SPV_VALVE_mixed_float_dot_product.
+     if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
+         name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
+@@ -91,7 +98,7 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
+         return {};
+     }
+ #if !defined(NDEBUG) || defined(GGML_VULKAN_VALIDATE)
+-    spv_context context = spvContextCreate(spv16 ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
++    spv_context context = spvContextCreate(target == 2 ? SPV_ENV_VULKAN_1_1 : spv16 ? SPV_ENV_VULKAN_1_3 : SPV_ENV_VULKAN_1_2);
+     spv_diagnostic diagnostic = nullptr;
+     if (spvValidateBinary(context, result.cbegin(), result.cend() - result.cbegin(), &diagnostic) != SPV_SUCCESS) {
+         error = "SPIR-V validation failed for " + name + ": " + (diagnostic ? diagnostic->error : "no diagnostic");
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 079bd71..a997b8e 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -775,6 +775,7 @@ struct vk_device_struct {
+     bool support_async;
+     bool async_use_transfer_queue;
+     bool has_internally_synchronized_queues = false;
++    bool api_1_1 = false; // Vulkan 1.1 instance or device, see ggml_vk_api_1_1()
+     uint32_t subgroup_size;
+     uint32_t subgroup_size_log2;
+     uint32_t shader_core_count;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f425f7b..cdb3535 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1123,6 +1123,10 @@ std::unique_ptr<vk_queue> ggml_vk_create_queue(vk_device& device, uint32_t queue
+     }
+ 
+     h->queue = device->device.getQueue2(queue_info2);
++    if (!h->queue && !device->has_internally_synchronized_queues) {
++        // vkGetDeviceQueue2 returns VK_NULL_HANDLE on some Vulkan 1.1 drivers (Mali-G76 r32p1, Android 12)
++        h->queue = device->device.getQueue(queue_family_index, queue_index);
++    }
+     h->device = device;
+     // Avoid concurrent submissions on NVIDIA due to driver bug.
+     if (device->vendor_id == VK_VENDOR_ID_NVIDIA) {
+@@ -3983,8 +3987,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
+     // 128/256/512 block sizes, picked by row length
+     for (uint32_t i = 0; i < 3; ++i) {
+-        const uint32_t block_size = 128u << i;
+-        const std::string suffix = "_" + std::to_string(block_size);
++        // capped by maxComputeWorkGroupInvocations (384 on Mali-G76)
++        const uint32_t block_size = std::min(128u << i, 1u << device->max_workgroup_size_log2);
++        const std::string suffix = "_" + std::to_string(128u << i);
+         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[0][0][i], "rms_norm_f32" + suffix, RMS_SHADER(rms_norm_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[0][1][i], "rms_norm_mul_f32" + suffix, RMS_SHADER(rms_norm_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[1][0][i], "rms_norm_bf16" + suffix, RMS_SHADER(rms_norm_bf16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+@@ -4005,8 +4010,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     if (sizeof(vk_op_rms_norm_mul_rope_push_constants) <= device->properties.limits.maxPushConstantsSize) {
+         for (uint32_t i = 0; i < 3; ++i) {
+-            const uint32_t block_size = 128u << i;
+-            const std::string suffix = "_" + std::to_string(block_size);
++            // capped by maxComputeWorkGroupInvocations (384 on Mali-G76)
++            const uint32_t block_size = std::min(128u << i, 1u << device->max_workgroup_size_log2);
++            const std::string suffix = "_" + std::to_string(128u << i);
+             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f32[i], "rms_norm_mul_rope_f32_f32" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f32), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_f32_f16[i], "rms_norm_mul_rope_f32_f16" + suffix, RMS_SHADER(rms_norm_mul_rope_f32_f16), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_rope_bf16_bf16[i], "rms_norm_mul_rope_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_rope_bf16_bf16), "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+@@ -4908,7 +4914,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         auto & task = claimed_task;
+         size_t word_count = 0;
+         const char * error = nullptr;
+-        const uint32_t * spirv = ggml_vk_compile_shader(task.shader_size, task.shader_data, &word_count, &error);
++        std::string recipe;
++        if (device->api_1_1) {
++            // Switch the recipe's target from 0 (Vulkan 1.2 / SPIR-V 1.5) to 2 (Vulkan 1.1 / SPIR-V 1.3)
++            recipe.assign(task.shader_data, task.shader_size);
++            const size_t eol = recipe.find('\n');
++            if (eol != std::string::npos && eol >= 2 && recipe.compare(eol - 2, 2, " 0") == 0) {
++                recipe[eol - 1] = '2';
++            }
++        }
++        const uint32_t * spirv = recipe.empty() ? ggml_vk_compile_shader(task.shader_size, task.shader_data, &word_count, &error)
++                                                : ggml_vk_compile_shader(recipe.size(), recipe.data(), &word_count, &error);
+         if (!spirv) {
+             GGML_ABORT("ggml_vulkan: %s", error);
+         }
+@@ -4965,6 +4981,12 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
+     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
+ }
+ 
++// A Vulkan 1.1 instance or device (e.g. Android drivers) can't use the Vulkan11/12 structs or the core 1.2 entry points.
++// It uses the extensions that were promoted to 1.2 instead, and its shaders are compiled for SPIR-V 1.3.
++static bool ggml_vk_api_1_1(const vk::PhysicalDevice & physical_device) {
++    return std::min(vk::enumerateInstanceVersion(), physical_device.getProperties().apiVersion) < VK_API_VERSION_1_2;
++}
++
+ vk_device ggml_vk_get_device(size_t idx) {
+     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
+ 
+@@ -4988,6 +5010,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->physical_device = physical_devices[dev_num];
+         const std::vector<vk::ExtensionProperties> ext_props = device->physical_device.enumerateDeviceExtensionProperties();
++        device->api_1_1 = ggml_vk_api_1_1(device->physical_device);
++        auto has_ext = [&](const char * name) {
++            return std::any_of(ext_props.begin(), ext_props.end(), [&](const vk::ExtensionProperties & e) { return strcmp(name, e.extensionName) == 0; });
++        };
+ 
+         device->architecture = get_device_architecture(device->physical_device);
+ 
+@@ -5094,6 +5120,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+             }
+         }
+ 
++        if (device->api_1_1) {
++            // Some cooperative matrix shaders need SPIR-V 1.4 or 1.6
++            device->coopmat_support = false;
++            coopmat2_support = false;
++        }
++
+         vk::PhysicalDeviceProperties2 props2;
+         vk::PhysicalDeviceMaintenance3Properties props3;
+         vk::PhysicalDeviceMaintenance4Properties props4;
+@@ -5115,6 +5147,17 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         VkBaseOutStructure * last_struct = (VkBaseOutStructure *)&vk12_props;
+ 
++        // Vulkan 1.1: the subgroup properties come from subgroup_props, the float controls from VK_KHR_shader_float_controls.
++        vk::PhysicalDeviceFloatControlsProperties float_controls_props;
++        if (device->api_1_1) {
++            driver_props.pNext = nullptr;
++            last_struct = (VkBaseOutStructure *)&driver_props;
++            if (has_ext("VK_KHR_shader_float_controls")) {
++                last_struct->pNext = (VkBaseOutStructure *)&float_controls_props;
++                last_struct = (VkBaseOutStructure *)&float_controls_props;
++            }
++        }
++
+         if (maintenance4_support) {
+             last_struct->pNext = (VkBaseOutStructure *)&props4;
+             last_struct = (VkBaseOutStructure *)&props4;
+@@ -5155,6 +5198,13 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->vendor_id = device->properties.vendorID;
+         device->driver_id = driver_props.driverID;
+ 
++        if (device->api_1_1) {
++            vk11_props.subgroupSupportedStages = subgroup_props.supportedStages;
++            vk11_props.subgroupSupportedOperations = subgroup_props.supportedOperations;
++            vk12_props.shaderRoundingModeRTEFloat16 = float_controls_props.shaderRoundingModeRTEFloat16;
++            vk12_props.shaderDenormPreserveFloat16 = float_controls_props.shaderDenormPreserveFloat16;
++        }
++
+         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
+ 
+         // Implementing the async backend interfaces seems broken on older Intel HW,
+@@ -5298,13 +5348,56 @@ vk_device ggml_vk_get_device(size_t idx) {
+         vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+         device_features2.pNext = &vk11_features;
+ 
+-        VkPhysicalDeviceVulkan12Features vk12_features;
++        VkPhysicalDeviceVulkan12Features vk12_features {};
+         vk12_features.pNext = nullptr;
+         vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+         vk11_features.pNext = &vk12_features;
+ 
+         last_struct = (VkBaseOutStructure *)&vk12_features;
+ 
++        // Vulkan 1.1: query and enable the extension feature structs instead of the Vulkan11/12 ones.
++        // Buffer device address stays disabled, it would need the KHR entry points.
++        VkPhysicalDevice16BitStorageFeatures storage16_features {};
++        storage16_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
++        VkPhysicalDevice8BitStorageFeatures storage8_features {};
++        storage8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
++        VkPhysicalDeviceShaderFloat16Int8Features float16_int8_features {};
++        float16_int8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
++        VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features {};
++        timeline_semaphore_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
++        VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroup_extended_types_features {};
++        subgroup_extended_types_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
++        VkPhysicalDeviceVulkanMemoryModelFeatures vulkan_memory_model_features {};
++        vulkan_memory_model_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
++        VkPhysicalDeviceHostQueryResetFeatures host_query_reset_features {};
++        host_query_reset_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
++
++        if (device->api_1_1) {
++            const std::pair<const char *, void *> api_1_1_extensions[] = {
++                { nullptr, &storage16_features }, // core in 1.1, VK_KHR_16bit_storage is enabled below
++                { "VK_KHR_8bit_storage", &storage8_features },
++                { "VK_KHR_shader_float16_int8", &float16_int8_features },
++                { "VK_KHR_timeline_semaphore", &timeline_semaphore_features },
++                { "VK_KHR_shader_subgroup_extended_types", &subgroup_extended_types_features },
++                { "VK_KHR_vulkan_memory_model", &vulkan_memory_model_features },
++                { "VK_EXT_host_query_reset", &host_query_reset_features },
++                { "VK_KHR_shader_float_controls", nullptr },
++            };
++            last_struct = (VkBaseOutStructure *)&device_features2;
++            for (const auto & [ext, features] : api_1_1_extensions) {
++                if (ext != nullptr) {
++                    if (!has_ext(ext)) {
++                        continue;
++                    }
++                    device_extensions.push_back(ext);
++                }
++                if (features != nullptr) {
++                    last_struct->pNext = (VkBaseOutStructure *)features;
++                    last_struct = (VkBaseOutStructure *)features;
++                }
++            }
++        }
++
+         VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR internally_synchronized_queues_features{};
+         internally_synchronized_queues_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR;
+         internally_synchronized_queues_features.pNext = nullptr;
+@@ -5487,6 +5580,16 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+ 
++        if (device->api_1_1) {
++            if (!timeline_semaphore_features.timelineSemaphore) {
++                std::cerr << "ggml_vulkan: device " << GGML_VK_NAME << idx << " does not support timeline semaphores." << std::endl;
++                throw std::runtime_error("Unsupported device");
++            }
++            vk11_features.storageBuffer16BitAccess = storage16_features.storageBuffer16BitAccess;
++            vk12_features.shaderFloat16 = float16_int8_features.shaderFloat16;
++            vk12_features.vulkanMemoryModel = vulkan_memory_model_features.vulkanMemoryModel;
++        }
++
+         device->device_fault = device->device_fault && fault_features.deviceFault;
+ 
+         device->has_internally_synchronized_queues = internally_synchronized_queues_features.internallySynchronizedQueues;
+@@ -5717,7 +5820,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device_extensions.push_back("VK_KHR_shader_non_semantic_info");
+ #endif
+ 
+-        if (device->fp16) {
++        if (device->fp16 && !device->api_1_1) { // already enabled above on Vulkan 1.1
+             device_extensions.push_back("VK_KHR_shader_float16_int8");
+         }
+ 
+@@ -5850,6 +5953,16 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device_create_info.setPNext(&device_features2);
+         device->device = device->physical_device.createDevice(device_create_info);
+ 
++        if (device->api_1_1) {
++            // The loader may return core 1.2 entry points that a 1.1 driver doesn't implement, so the dispatcher
++            // doesn't fall back to the aliases by itself. Assumes all devices in use are 1.1 devices then.
++            auto & dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
++            dispatcher.vkWaitSemaphores = (PFN_vkWaitSemaphores) vkGetInstanceProcAddr(vk_instance.instance, "vkWaitSemaphoresKHR");
++            dispatcher.vkSignalSemaphore = (PFN_vkSignalSemaphore) vkGetInstanceProcAddr(vk_instance.instance, "vkSignalSemaphoreKHR");
++            dispatcher.vkGetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue) vkGetInstanceProcAddr(vk_instance.instance, "vkGetSemaphoreCounterValueKHR");
++            dispatcher.vkResetQueryPool = (PFN_vkResetQueryPool) vkGetInstanceProcAddr(vk_instance.instance, "vkResetQueryPoolEXT");
++        }
++
+         if (device->device_fault) {
+             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
+                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+@@ -6129,6 +6242,15 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+     // Pointer to the last chain element
+     last_struct = (VkBaseOutStructure *)&vk12_features;
+ 
++    // Vulkan 1.1: use the VK_KHR_shader_float16_int8 struct instead
++    const bool api_1_1 = ggml_vk_api_1_1(physical_device);
++    VkPhysicalDeviceShaderFloat16Int8Features float16_int8_features {};
++    float16_int8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
++    if (api_1_1) {
++        device_features2.pNext = fp16_compute ? &float16_int8_features : nullptr;
++        last_struct = fp16_compute ? (VkBaseOutStructure *)&float16_int8_features : (VkBaseOutStructure *)&device_features2;
++    }
++
+ #if defined(VK_KHR_cooperative_matrix)
+     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopmat_features;
+     coopmat_features.pNext = nullptr;
+@@ -6202,6 +6324,9 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+ 
+     vkGetPhysicalDeviceFeatures2(physical_device, &device_features2);
+ 
++    if (api_1_1) {
++        vk12_features.shaderFloat16 = float16_int8_features.shaderFloat16;
++    }
+     fp16 = fp16 && vk12_features.shaderFloat16;
+ 
+ #if defined(VK_KHR_shader_bfloat16)
+@@ -6281,15 +6406,16 @@ void ggml_vk_instance_init() {
+ 
+     // vkEnumerateInstanceVersion is Vulkan 1.1. A null value indicated Vulkan 1.0.
+     if (ggml_vk_default_dispatcher_instance.vkEnumerateInstanceVersion == nullptr) {
+-        GGML_LOG_ERROR("ggml_vulkan: Error: Vulkan 1.2 required.");
+-        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, "Vulkan 1.2 required");
++        GGML_LOG_ERROR("ggml_vulkan: Error: Vulkan 1.1 required.");
++        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, "Vulkan 1.1 required");
+     }
+ 
+     uint32_t api_version = vk::enumerateInstanceVersion();
+ 
+-    if (api_version < VK_API_VERSION_1_2) {
+-        GGML_LOG_ERROR("ggml_vulkan: Error: Vulkan 1.2 required.");
+-        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, "Vulkan 1.2 required");
++    // Vulkan 1.1 loaders/devices are supported through the extensions that were promoted to 1.2, see ggml_vk_api_1_1().
++    if (api_version < VK_API_VERSION_1_1) {
++        GGML_LOG_ERROR("ggml_vulkan: Error: Vulkan 1.1 required.");
++        throw vk::SystemError(vk::Result::eErrorFeatureNotPresent, "Vulkan 1.1 required");
+     }
+ 
+     vk::ApplicationInfo app_info{ "ggml-vulkan", 1, nullptr, 0, api_version };
+@@ -16516,8 +16642,8 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
+         return false;
+     }
+ 
+-    // shared memory size for passing data from mul->rope
+-    if (mul->ne[0] > 1024) {
++    // shared memory size for passing data from mul->rope (2x the largest rms_norm block size)
++    if (mul->ne[0] > 2 * std::min(512u, 1u << ctx->device->max_workgroup_size_log2)) {
+         return false;
+     }
+ 
+@@ -18804,6 +18930,21 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+     vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+     device_features2.pNext = &vk11_features;
+ 
++    if (ggml_vk_api_1_1(vkdev)) {
++        // Vulkan 1.1: 16-bit storage is core, timeline semaphores need VK_KHR_timeline_semaphore
++        VkPhysicalDevice16BitStorageFeatures storage16_features {};
++        storage16_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
++        VkPhysicalDeviceTimelineSemaphoreFeatures timeline_semaphore_features {};
++        timeline_semaphore_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
++        device_features2.pNext = &storage16_features;
++        const std::vector<vk::ExtensionProperties> ext_props = vkdev.enumerateDeviceExtensionProperties();
++        if (std::any_of(ext_props.begin(), ext_props.end(), [](const vk::ExtensionProperties & e) { return strcmp("VK_KHR_timeline_semaphore", e.extensionName) == 0; })) {
++            storage16_features.pNext = &timeline_semaphore_features;
++        }
++        vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
++        return storage16_features.storageBuffer16BitAccess && timeline_semaphore_features.timelineSemaphore;
++    }
++
+     vkGetPhysicalDeviceFeatures2(vkdev, &device_features2);
+ 
+     return vk11_features.storageBuffer16BitAccess;
