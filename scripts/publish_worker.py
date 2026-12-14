@@ -51,9 +51,11 @@ def main():
         server=f"{hostname}.local.",
     )
 
-    zeroconf.register_service(service_info)
+    # If the name is still announced (another copy, or a record other hosts
+    # haven't expired yet), register as "...-2" instead of crashing.
+    zeroconf.register_service(service_info, allow_name_change=True)
 
-    print(f"Publishing SSH service '{service_name}' for {user_name}@{ip_address} on port {port}")
+    print(f"Publishing SSH service '{service_info.name}' for {user_name}@{ip_address} on port {port}", flush=True)
     print("Press Ctrl+C to stop.")
 
     try:

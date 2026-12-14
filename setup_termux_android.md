@@ -29,3 +29,9 @@ This command fetches the script content and pipes it directly to `bash` for exec
 ---
 
 The URLs provided point to the `setup_termux.sh` script in the `main` branch of the `samirma/cookbook` GitHub repository.
+
+## Keeping the worker running
+
+- `~/.bashrc` runs `run_termux.sh` in every new Termux tab and SSH login. It only starts `sshd` and `publish_worker.py` when they aren't already running, and runs them as `termux-services` (restarted automatically if they crash). Logs: `$PREFIX/var/log/sv/<service>/current`.
+- **Battery:** in Android settings, set Termux's battery use to *Unrestricted* (on Samsung: *Settings → Apps → Termux → Battery*). The scripts also take a Termux wake lock, but Android can still stop a restricted app with the screen off.
+- **Start at boot (optional):** install the **Termux:Boot** app and open it once. Setup already created `~/.termux/boot/start-worker`. Get Termux:Boot from the same store as Termux itself; add-ons from another source won't work with it.
